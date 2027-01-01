@@ -1,0 +1,458 @@
+# =============================================================================
+#  Hue Tap Dial - Dimming Dynamique Multi-Lampes (Z2M / MQTT)
+#  Version : 2.6.2
+#
+#  CHANGELOG
+#  2.6.2 - Fix regression HA 2026.11 : chaque appui de BOUTON plantait
+#          ("Error rendering variables: UndefinedError: 'dict object' has
+#          no attribute 'action_step_size'"), donc aucune action bouton ne
+#          partait (store, lumiere, clim, lit). Seule la rotation envoie
+#          action_step_size. Avant HA 2026.11, `Undefined | int(0)`
+#          rendait 0 ; depuis, int()/float() levent une erreur sur
+#          Undefined (la valeur par defaut ne couvre plus que les valeurs
+#          non convertibles). raw_step passe a `| default(0) | int(0)` :
+#          default() rattrape le champ absent, int(0) le champ null ou
+#          vide. Calcul de rotation inchange.
+#  2.6.1 -Fix bug reproductible : ref_current_pct plantait
+#          ("int got invalid input 'None'") quand l'attribut brightness de
+#          ref_entity est absent (lampe eteinte sans brightness stocke).
+#          `| default(0) | int` ne rattrape pas un None reel (default ne
+#          reagit qu'a Undefined) ; remplace par `| int(0)` qui gere le
+#          None directement. Se produisait
+#          a chaque pression sur une lampe hors ligne/eteinte sans etat de
+#          brightness memorise.
+#  2.6.0 - Le saut net a 100% introduit en 2.5.0 est remplace par une
+#          transition progressive, dont la taille est DERIVEE AUTOMATIQUEMENT
+#          du multiplicateur (aucun nouveau champ UI) :
+#            blend_start = min(100 * multiplicateur, 100)
+#          Au-dela de blend_start, la Lampe 2 interpole lineairement entre
+#          "blend_start * multiplicateur" et 100%, pour arriver pile a 100%
+#          quand la Lampe 1 atteint 100%. En dessous, comportement inchange
+#          (Lampe 2 = Lampe 1 * multiplicateur). Continuite verifiee a la
+#          jonction (blend_start) : les deux branches donnent la meme valeur,
+#          donc pas de micro-saut. Un multiplicateur proche de 1 donne une
+#          zone de transition etroite voire nulle (rien a rattraper) ; un
+#          multiplicateur eloigne de 1 donne une transition plus large.
+#  2.5.0 - Saut net a 100% (remplace en 2.6.0).
+#  2.4.0 - Remplacement du ratio/diviseur par un MULTIPLICATEUR + un SEUIL BAS.
+#  2.3.0 - Lampe 2 pilotee en position absolue derivee de la Lampe 1.
+#  2.2.0 - Introduction du ratio (obsolete, remplace en 2.4.0).
+#  2.1.0 - Elargissement des plages min/max (obsolete depuis 2.2.0).
+#  2.0.0 - Support multi-lampes, fix depart a 0%, robustesse unavailable.
+#  1.0.0 - Version initiale : dimming cubique, 2 options mono-lampe.
+#
+#  NOTE Adaptive Lighting : si AL pilote une lampe controlee ici, activer
+#  "adapt_only_on_bare_turn_on" sur l'instance AL correspondante. Verifier
+#  aussi min_brightness/max_brightness sur chaque instance AL : ce sont des
+#  plafonds independants qui s'appliquent des qu'AL reprend la main
+#  (intercept=true), peu importe ce que ce blueprint calcule.
+# =============================================================================
+blueprint:
+  name: Hue Tap Dial - Dimming Dynamique Multi-Lampes (Z2M / MQTT) v2.6.2
+  description: >
+    # 🎛️ Philips Hue Tap Dial — Dimming Dynamique via MQTT
+
+    **Version: 2.6.2**
+
+    Pour piloter un **Philips Hue Tap Dial Switch** via
+    Zigbee2MQTT, avec un **dimming dynamique à courbe cubique**.
+
+    ## ✨ Fonctions clés
+    - **Multi-lampes proportionnel** : l'option B pilote 1 ou 2 lampes. La
+      Lampe 1 est la référence. La Lampe 2 suit en position absolue :
+      `niveau L1 × multiplicateur`, sauf sous un seuil bas où elle reste
+      éteinte, et sauf tout en haut où elle rejoint **progressivement** 100 %
+      (zone de transition calculée automatiquement à partir du
+      multiplicateur, aucun réglage supplémentaire requis).
+    - **Départ à 0 %** : une lampe éteinte démarre au premier cran depuis 0.
+
+    ## 🧠 Stratégie de dimming
+    - **Lampe 1 / Option A** — allumée → `brightness_step_pct` relatif.
+      Éteinte + rotation ↑ → `brightness_pct` absolu, départ à 0.
+    - **Lampe 2** — toujours en `brightness_pct` absolu :
+      - Niveau visé L1 < seuil bas → Lampe 2 éteinte.
+      - Niveau visé L1 < `100 × multiplicateur` → Lampe 2 = niveau visé × multiplicateur.
+      - Au-delà → transition linéaire jusqu'à 100 % pile à 100 % sur L1.
+    - Rotation ↓ amenant sous 0 % → extinction. Lampe indisponible → ignorée.
+
+    ## 📐 Calibrer deux lampes de puissances différentes
+    Allumer les deux lampes à plusieurs niveaux (ex. 25 % et 50 % sur la
+    Lampe 1), régler la Lampe 2 au même rendu visuel, et calculer
+    % Lampe 2 / % Lampe 1 → c'est le multiplicateur. La zone de transition
+    finale se déduit seule de cette valeur.
+
+    ## ⚠️ Adaptive Lighting
+    Si AL pilote une des lampes, activer `adapt_only_on_bare_turn_on` sur
+    l'instance concernée, et vérifier `min_brightness`/`max_brightness` —
+    ces bornes s'appliquent dès qu'AL reprend la main (`intercept: true`),
+    indépendamment de ce blueprint.
+
+    ## 📋 Prérequis
+    - Philips Hue Tap Dial Switch (RDM002) appairé dans **Zigbee2MQTT**
+    - Un helper `input_select` à 2 options
+    - Home Assistant 2024.10.0 ou plus récent
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+  source_url: https://github.com/lobdt/homeassistant-config/blob/main/blueprints/automation/lobdt/philips_hue_tap_dial_dynamic_dimming.yaml
+
+  input:
+    section_mqtt:
+      name: 1️⃣ Connexion Zigbee2MQTT
+      icon: mdi:zigbee
+      input:
+        z2m_topic:
+          name: Topic MQTT de la télécommande
+          description: >
+            Topic Z2M complet, généralement `zigbee2mqtt/<Nom de la télécommande>`.
+          selector:
+            text:
+
+    section_dimming:
+      name: 2️⃣ Molette — Dimming dynamique
+      icon: mdi:knob
+      input:
+        light_selector:
+          name: Sélecteur de lampe (input_select)
+          description: >
+            Helper `input_select` à 2 options. Les noms doivent correspondre
+            EXACTEMENT aux valeurs saisies ci-dessous.
+          selector:
+            entity:
+              filter:
+                - domain: input_select
+
+        light_option_a_name:
+          name: Option A — Nom dans l'input_select
+          default: "Chambre-Plafond"
+          selector:
+            text:
+        light_option_a_entity:
+          name: Option A — Lampe contrôlée
+          selector:
+            entity:
+              filter:
+                - domain: light
+        light_option_a_max:
+          name: Option A — Puissance max de la courbe
+          default: 110
+          selector:
+            number:
+              min: 1
+              max: 200
+              step: 1
+              mode: slider
+        light_option_a_min:
+          name: Option A — Pas minimum
+          default: 3
+          selector:
+            number:
+              min: 1
+              max: 10
+              step: 1
+              mode: slider
+
+        light_option_b_name:
+          name: Option B — Nom dans l'input_select
+          default: "Chambre-Ambiance"
+          selector:
+            text:
+
+        light_option_b1_entity:
+          name: Option B — Lampe 1 (référence, obligatoire)
+          selector:
+            entity:
+              filter:
+                - domain: light
+        light_option_b1_max:
+          name: Option B — Lampe 1 — Puissance max de la courbe
+          default: 130
+          selector:
+            number:
+              min: 1
+              max: 200
+              step: 1
+              mode: slider
+        light_option_b1_min:
+          name: Option B — Lampe 1 — Pas minimum
+          default: 2
+          selector:
+            number:
+              min: 1
+              max: 10
+              step: 1
+              mode: slider
+
+        light_option_b2_entity:
+          name: Option B — Lampe 2 (optionnelle)
+          description: >
+            Deuxième lampe du slot B. Laisser vide si une seule lampe suffit.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: light
+        light_option_b2_multiplier:
+          name: Option B — Lampe 2 — Multiplicateur
+          description: >
+            Niveau de la Lampe 2 = niveau visé de la Lampe 1 × ce nombre.
+            La zone de transition finale vers 100 % est déduite automatiquement
+            de cette valeur (aucun réglage séparé nécessaire).
+          default: 0.7
+          selector:
+            number:
+              min: 0.05
+              max: 5
+              step: 0.05
+              mode: slider
+        light_option_b2_low_threshold:
+          name: Option B — Lampe 2 — Seuil bas (% de la Lampe 1)
+          description: >
+            En dessous de ce niveau sur la Lampe 1, la Lampe 2 reste éteinte
+            plutôt que de suivre le multiplicateur. Mettre à 0 pour désactiver.
+          default: 16
+          selector:
+            number:
+              min: 0
+              max: 100
+              step: 1
+              mode: slider
+
+        step_normalize:
+          name: Normalisation du step_size
+          default: 100
+          selector:
+            number:
+              min: 50
+              max: 255
+              step: 5
+              mode: slider
+
+        action_on_rotate:
+          name: Action supplémentaire à chaque rotation
+          default: []
+          selector:
+            action:
+
+    section_button_1:
+      name: 3️⃣ Bouton 1
+      icon: mdi:numeric-1-circle-outline
+      input:
+        button_1_short:
+          name: Bouton 1 — Appui court
+          default: []
+          selector:
+            action:
+        button_1_long:
+          name: Bouton 1 — Appui long
+          default: []
+          selector:
+            action:
+
+    section_button_2:
+      name: 4️⃣ Bouton 2
+      icon: mdi:numeric-2-circle-outline
+      input:
+        button_2_short:
+          name: Bouton 2 — Appui court
+          default: []
+          selector:
+            action:
+        button_2_long:
+          name: Bouton 2 — Appui long
+          default: []
+          selector:
+            action:
+
+    section_button_3:
+      name: 5️⃣ Bouton 3
+      icon: mdi:numeric-3-circle-outline
+      input:
+        button_3_short:
+          name: Bouton 3 — Appui court
+          default: []
+          selector:
+            action:
+        button_3_long:
+          name: Bouton 3 — Appui long
+          default: []
+          selector:
+            action:
+
+    section_button_4:
+      name: 6️⃣ Bouton 4
+      icon: mdi:numeric-4-circle-outline
+      input:
+        button_4_short:
+          name: Bouton 4 — Appui court
+          default: []
+          selector:
+            action:
+        button_4_long:
+          name: Bouton 4 — Appui long
+          default: []
+          selector:
+            action:
+
+    section_context:
+      name: 7️⃣ Avancé — Suivi de contexte
+      icon: mdi:cog
+      collapsed: true
+      input:
+        last_pressed:
+          name: Helper de suivi (input_text)
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+
+mode: parallel
+max: 10
+
+trigger:
+  - platform: mqtt
+    topic: !input z2m_topic
+
+variables:
+  opt_a_name: !input light_option_a_name
+  opt_a_entity: !input light_option_a_entity
+  opt_a_min: !input light_option_a_min
+  opt_a_max: !input light_option_a_max
+
+  opt_b_name: !input light_option_b_name
+  opt_b1_entity: !input light_option_b1_entity
+  opt_b1_min: !input light_option_b1_min
+  opt_b1_max: !input light_option_b1_max
+  opt_b2_entity: !input light_option_b2_entity
+  opt_b2_multiplier: !input light_option_b2_multiplier
+  opt_b2_low_threshold: !input light_option_b2_low_threshold
+
+  selector_entity: !input light_selector
+  normalize: !input step_normalize
+
+  act: "{{ trigger.payload_json.action | default('') }}"
+  raw_step: "{{ trigger.payload_json.action_step_size | default(0) | int(0) }}"
+  direction: "{{ 'up' if act == 'brightness_step_up' else 'down' }}"
+  selected: "{{ states(selector_entity) }}"
+  norm: "{{ ([raw_step, normalize | int] | min) / (normalize | int) }}"
+
+  ref_entity: "{{ opt_a_entity if selected == opt_a_name else opt_b1_entity }}"
+  ref_min: "{{ opt_a_min if selected == opt_a_name else opt_b1_min }}"
+  ref_max: "{{ opt_a_max if selected == opt_a_name else opt_b1_max }}"
+  ref_state: "{{ states(ref_entity) }}"
+  ref_off: "{{ ref_state == 'off' }}"
+
+  ref_step: >
+    {{ [ [ (((norm | float) ** 3) * (ref_max | float)) | round(0) | int, 100 ] | min, ref_min | int ] | max }}
+  ref_signed: "{{ ref_step if direction == 'up' else (ref_step * -1) }}"
+
+  ref_current_pct: >
+    {{ 0 if ref_off else ((state_attr(ref_entity, 'brightness') | int(0)) / 255 * 100) }}
+
+  ref_target_pct: >
+    {{ [ [ (ref_current_pct | float) + (ref_signed | int), 0 ] | max, 100 ] | min }}
+
+  # ── Lampe 2 : seuil bas, multiplicateur, transition auto-derivee ────
+  #    blend_start = min(100 * multiplicateur, 100) : au-dela, on interpole
+  #    lineairement jusqu'a 100% pile a 100% sur la Lampe 1. Continuite
+  #    garantie a la jonction (les deux branches donnent la meme valeur).
+  l2_target_pct: >
+    {% set m = opt_b2_multiplier | float %}
+    {% set blend_start = [100 * m, 100] | min %}
+    {% if (ref_target_pct | float) < (opt_b2_low_threshold | float) %}
+      0
+    {% elif (ref_target_pct | float) >= blend_start %}
+      {% set start_l2 = blend_start * m %}
+      {% set span = 100 - blend_start %}
+      {% set progress = 0 if span <= 0 else ((ref_target_pct | float) - blend_start) / span %}
+      {{ (start_l2 + progress * (100 - start_l2)) | round(0) | int }}
+    {% else %}
+      {{ ((ref_target_pct | float) * m) | round(0) | int }}
+    {% endif %}
+
+  l2_active: >
+    {{ selected != opt_a_name and opt_b2_entity and states(opt_b2_entity) in ['on', 'off'] }}
+
+action:
+  - choose:
+      - conditions:
+          - condition: template
+            value_template: "{{ act in ['brightness_step_up', 'brightness_step_down'] }}"
+        sequence:
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ ref_off and direction == 'up' and ref_state in ['on','off'] }}"
+                sequence:
+                  - action: light.turn_on
+                    target:
+                      entity_id: "{{ ref_entity }}"
+                    data:
+                      brightness_pct: "{{ ref_step }}"
+                      transition: 0
+              - conditions:
+                  - condition: template
+                    value_template: "{{ not ref_off and ref_state in ['on','off'] }}"
+                sequence:
+                  - action: light.turn_on
+                    target:
+                      entity_id: "{{ ref_entity }}"
+                    data:
+                      brightness_step_pct: "{{ ref_signed }}"
+                      transition: 0
+
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ l2_active and (l2_target_pct | int) > 0 }}"
+                sequence:
+                  - action: light.turn_on
+                    target:
+                      entity_id: "{{ opt_b2_entity }}"
+                    data:
+                      brightness_pct: "{{ l2_target_pct }}"
+                      transition: 0
+              - conditions:
+                  - condition: template
+                    value_template: "{{ l2_active and (l2_target_pct | int) <= 0 and states(opt_b2_entity) == 'on' }}"
+                sequence:
+                  - action: light.turn_off
+                    target:
+                      entity_id: "{{ opt_b2_entity }}"
+
+          - alias: Action supplémentaire optionnelle sur rotation
+            sequence: !input action_on_rotate
+
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_1_press_release' }}"
+        sequence: !input button_1_short
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_1_hold_release' }}"
+        sequence: !input button_1_long
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_2_press_release' }}"
+        sequence: !input button_2_short
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_2_hold_release' }}"
+        sequence: !input button_2_long
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_3_press_release' }}"
+        sequence: !input button_3_short
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_3_hold_release' }}"
+        sequence: !input button_3_long
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_4_press_release' }}"
+        sequence: !input button_4_short
+      - conditions:
+          - condition: template
+            value_template: "{{ act == 'button_4_hold_release' }}"
+        sequence: !input button_4_long

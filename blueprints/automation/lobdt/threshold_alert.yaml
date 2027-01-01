@@ -1,0 +1,787 @@
+blueprint:
+  name: Threshold Alert & Repeat
+  description: >
+    # 🔔 Threshold Alert & Repeat
+
+    **Version: 5.13**
+
+
+    Envoie une notification répétée tant qu'un ou plusieurs capteurs dépassent
+    un seuil ou sont dans un état indésirable. Notifie aussi quand le
+    problème est résolu. Détecte aussi si un capteur ne répond plus.
+
+
+    **Cas d'usage typiques :**
+    - Frigo / congélateur trop chaud (numérique)
+    - Détecteur d'inondation / fuite d'eau (état binaire)
+    - Capteur CO₂ trop élevé (numérique)
+    - Porte ouverte trop longtemps (état binaire)
+
+
+    **⚠️ Une seule politique de destinataires par instance :**
+
+    Le champ "Capteur(s)" accepte plusieurs entités — mais ne regroupez
+    ensemble dans une même instance QUE des capteurs qui doivent notifier
+    EXACTEMENT les mêmes personnes. Un capteur dont l'alerte doit aussi
+    aller à des tiers externes (ex : voisins pour un risque bâtiment) ne
+    doit jamais partager une instance avec un capteur privé — sinon le
+    capteur privé hérite silencieusement des mêmes destinataires externes.
+    En cas de doute, une instance séparée par capteur reste le choix sûr.
+
+
+    **Fonctionnement :**
+
+    1. Remplis soit **Entité(s) numérique(s)** soit **Entité(s) état**
+       (pas les deux).
+    2. Le trigger se déclenche quand le seuil/état est atteint pendant le
+       délai de confirmation, sur n'importe lequel des capteurs choisis.
+    3. La notification d'alerte est envoyée (avec le nom du capteur
+       déclencheur inclus par défaut), puis répétée à intervalle régulier
+       tant qu'AU MOINS UN des capteurs reste en alerte.
+    4. Quand TOUS les capteurs sont revenus à la normale, une notification
+       de retour à la normale est envoyée.
+    5. Si un capteur ne répond plus (unavailable ou données trop
+       anciennes), une notification dédiée est envoyée.
+
+
+    **À savoir :**
+
+    - **Un seul capteur par instance si possible.** Avec plusieurs capteurs,
+      deux alertes qui se chevauchent ouvrent deux boucles de rappel, donc deux
+      notifications par intervalle. Un doublon vaut mieux qu'un silence.
+    - **Redémarrage de Home Assistant pendant une alerte** : l'alerte repart
+      après le délai de confirmation, mais le retour à la normale de l'alerte
+      interrompue n'est pas annoncé.
+    - **Âge des données** : mesuré avec `last_reported`, qui avance à chaque
+      écriture, même à valeur identique. Un capteur dont la valeur ne bouge pas
+      n'est donc pas déclaré muet tant qu'il rapporte.
+    - **Un canal en panne** (email, push…) n'arrête ni les autres canaux ni les
+      rappels. L'erreur reste visible dans le journal.
+    - **Alerte critique iOS** : `notify.send_message` n'accepte que `title` et
+      `message`. L'alerte critique et le bouton OK passent donc par l'ancien
+      service `notify.mobile_app_xxx`, pour deux personnes au plus.
+
+
+    **Versions :**
+
+    - **5.13** : champ facultatif « Entité(s) dont l'âge est surveillé », pour
+      les appareils dont l'entité d'alerte ne bouge presque jamais.
+    - **5.12** : l'âge se mesure avec `last_reported` au lieu de `last_updated`.
+    - **5.11** : reprise de l'alerte après un redémarrage de Home Assistant.
+    - **5.10** : les messages affichent la valeur du moment de l'envoi.
+    - **5.9** : le retour à la normale n'est annoncé qu'après une vraie alerte.
+    - **5.8** : `mode: parallel`, le watchdog n'interrompt plus les rappels.
+    - **5.7** : un canal de notification en panne n'arrête plus l'alerte.
+    - **5.6** : pas de vérification périodique quand le watchdog est désactivé.
+    - **5.5** : option d'auto-réparation (recharge l'intégration du capteur).
+    - **5.4** : alerte critique iOS et bouton OK, pour deux personnes au plus.
+    - **5.3** : âge maximum des données porté à 48 h.
+    - **5.2** : le watchdog notifie au plus une fois par 24 h.
+    - **5.0** : plusieurs capteurs et destinataires par instance.
+
+  domain: automation
+  author: lobdt
+  input:
+
+    # ─────────────────────────────────────────────────────
+    section_trigger:
+      name: 1️⃣ Déclencheur
+      icon: mdi:alert-circle-outline
+      collapsed: false
+      input:
+
+        numeric_entity:
+          name: Entité(s) numérique(s) (optionnel)
+          description: >
+            Capteur(s) numérique(s) à surveiller. L'alerte se déclenche si
+            la valeur d'AU MOINS UN dépasse le **Seuil** ci-dessous.
+
+            Ex: `sensor.frigo_temperature`
+
+            Laisser vide si tu utilises une/des entité(s) état.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              domain:
+                - sensor
+                - input_number
+
+        numeric_above:
+          name: Seuil — Au-dessus de
+          description: >
+            L'alerte se déclenche si la valeur dépasse ce seuil.
+            Ex: `8` pour un frigo (°C), `-10` pour un congélateur.
+          default: 0
+          selector:
+            number:
+              min: -100
+              max: 10000
+              step: 0.5
+              unit_of_measurement: ""
+              mode: box
+
+        state_entity:
+          name: Entité(s) état (optionnel)
+          description: >
+            Entité(s) dont l'état déclenche l'alerte. L'alerte se déclenche
+            si AU MOINS UNE est dans l'état déclencheur.
+            Ex: `binary_sensor.fuite_eau`
+
+            Laisser vide si tu utilises une/des entité(s) numérique(s).
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        alert_state:
+          name: État déclencheur
+          description: >
+            État qui déclenche l'alerte.
+            Ex: `on`, `detected`, `wet`, `open`
+          default: "on"
+          selector:
+            text: {}
+
+        confirmation_delay:
+          name: Délai de confirmation avant alerte
+          description: >
+            Attendre ce délai avant d'envoyer la première notification.
+            Évite les fausses alertes (ex: ouverture de porte de frigo).
+            Mettre à 0 pour une alerte immédiate (ex: fuite d'eau).
+          default:
+            minutes: 10
+          selector:
+            duration: {}
+
+    # ─────────────────────────────────────────────────────
+    section_notification:
+      name: 2️⃣ Notifications
+      icon: mdi:bell-outline
+      collapsed: false
+      input:
+
+        notify_entity:
+          name: Entité(s) de notification
+          description: >
+            Les entités notify à utiliser — visibles ici directement,
+            sans passer par un helper "groupe" séparé.
+            Ex: `notify.telephone_1`, `notify.telephone_2`,
+            `notify.alerte_maison`
+          default: []
+          selector:
+            entity:
+              multiple: true
+              domain: notify
+
+        critical_alert:
+          name: Alerte critique (bypass silencieux iOS)
+          description: >
+            Si activé, ajoute le payload critique iOS (bypass du mode
+            silencieux/Ne pas déranger) sur les notifications d'alerte et
+            de rappel. Pertinent pour un problème actif nécessitant une
+            action immédiate (ex: fuite d'eau) — pas pour un frigo un peu
+            chaud.
+
+            ⚠️ Nécessite `critical_push_service_1`/`_2` ci-dessous pour
+            avoir un effet réel — `notify.send_message` (utilisé pour tout
+            le reste) ne supporte pas ce payload, voir note technique
+            plus bas.
+          default: false
+          selector:
+            boolean: {}
+
+        critical_push_service_1:
+          name: Service push critique — personne 1 (optionnel)
+          description: >
+            Pour que l'alerte critique/bouton OK fonctionne réellement (voir
+            ci-dessus), indique ici un helper `input_text` qui contient le
+            nom du service `notify.mobile_app_xxx` de cette personne — ex.
+            `input_text.service_push_1`. Laisser vide pour ne pas
+            utiliser ce mécanisme pour cette personne.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+
+        critical_push_notify_entity_1:
+          name: Entité normale correspondante — personne 1 (optionnel)
+          description: >
+            L'entité de `notify_entity` ci-dessus que `critical_push_service_1`
+            remplace (évite un double envoi à la même personne). Ex.
+            `notify.telephone_1`.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: notify
+
+        critical_push_service_2:
+          name: Service push critique — personne 2 (optionnel)
+          description: >
+            Comme `critical_push_service_1`, pour une 2e personne. Ex.
+            `input_text.service_push_2`.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: input_text
+
+        critical_push_notify_entity_2:
+          name: Entité normale correspondante — personne 2 (optionnel)
+          description: >
+            L'entité de `notify_entity` que `critical_push_service_2`
+            remplace. Ex. `notify.telephone_2`.
+          default: []
+          selector:
+            entity:
+              filter:
+                - domain: notify
+
+        alert_title:
+          name: Titre de l'alerte
+          default: "⚠️ Alerte capteur"
+          selector:
+            text: {}
+
+        alert_message:
+          name: Message d'alerte
+          description: >
+            Tu peux utiliser des templates :
+            `{{ trigger.to_state.name }}` pour le nom du capteur
+            déclencheur, `{{ states('sensor.xxx') }}` pour une valeur
+            spécifique.
+          default: "🚨 Alerte : {{ trigger.to_state.name }} !"
+          selector:
+            text:
+              multiline: true
+
+        resolved_title:
+          name: Titre — Retour à la normale (optionnel)
+          description: Laisser vide pour ne pas notifier au retour à la normale.
+          default: "✅ Retour à la normale"
+          selector:
+            text: {}
+
+        resolved_message:
+          name: Message — Retour à la normale (optionnel)
+          default: "✔️ {{ trigger.to_state.name }} est revenu à la normale."
+          selector:
+            text:
+              multiline: true
+
+    # ─────────────────────────────────────────────────────
+    section_repeat:
+      name: 3️⃣ Répétition
+      icon: mdi:repeat
+      collapsed: false
+      input:
+
+        repeat_interval:
+          name: Intervalle de répétition
+          description: >
+            Nouvelle notification envoyée à cet intervalle tant qu'AU
+            MOINS UN capteur reste en alerte. Mettre à 0 pour désactiver
+            la répétition.
+          default:
+            minutes: 30
+          selector:
+            duration: {}
+
+    # ─────────────────────────────────────────────────────
+    section_watchdog:
+      name: 4️⃣ Surveillance capteur mort (optionnel)
+      icon: mdi:wifi-off
+      collapsed: true
+      input:
+
+        max_age_minutes:
+          name: Âge maximum des données (minutes)
+          description: >
+            Si un capteur n'envoie plus de données depuis ce nombre de
+            minutes, une notification d'alerte est envoyée. Couvre aussi
+            le cas `unavailable` ou `unknown`.
+
+            Mettre à `0` pour désactiver cette surveillance.
+
+            Valeur recommandée : 60 min pour un capteur Zigbee sur pile ;
+            jusqu'à 24-48h pour un capteur Matter/Thread "sleepy end device"
+            dont le rythme de report naturel est bien plus espacé.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 2880
+              step: 5
+              unit_of_measurement: min
+              mode: box
+
+        age_entity:
+          name: Entité(s) dont l'âge est surveillé (optionnel)
+          description: >
+            À remplir seulement si l'entité surveillée ne bouge presque
+            jamais : choisir alors une entité du même appareil qui change
+            souvent, comme sa température.
+
+            Laisser vide pour surveiller l'âge des entités de la section 1.
+          default: []
+          selector:
+            entity:
+              multiple: true
+
+        watchdog_check_frequency:
+          name: Fréquence de vérification périodique
+          description: >
+            À quelle fréquence re-vérifier l'âge des données (en plus de
+            la détection immédiate d'un passage à unavailable/unknown).
+          default: "/30"
+          selector:
+            select:
+              options:
+                - label: Toutes les 5 min
+                  value: "/5"
+                - label: Toutes les 15 min
+                  value: "/15"
+                - label: Toutes les 30 min
+                  value: "/30"
+              sort: false
+              multiple: false
+
+        watchdog_title:
+          name: Titre — Capteur mort
+          default: "📡 Capteur hors ligne"
+          selector:
+            text: {}
+
+        watchdog_message:
+          name: Message — Capteur mort
+          description: >
+            Message envoyé quand un capteur ne répond plus.
+          default: "Un capteur ne répond plus depuis trop longtemps !"
+          selector:
+            text:
+              multiline: true
+
+        auto_reload_integration:
+          name: Auto-réparation — recharger l'intégration si capteur proche du seuil
+          description: >
+            Si activé, quand un capteur approche le seuil "Âge maximum des
+            données" ci-dessus (à 80% de sa valeur), l'automation tente de
+            recharger automatiquement l'intégration propriétaire de ce
+            capteur (`homeassistant.reload_config_entry` ciblé sur
+            l'entité — HA résout lui-même l'intégration). Utile pour les
+            capteurs Matter/Thread sujets à une désync d'abonnement après un
+            redémarrage : la session bas niveau se rétablit mais les
+            rapports d'attributs non, jusqu'à ce que l'intégration soit
+            rechargée. Sans effet néfaste si l'intégration n'a pas ce
+            problème — juste un rechargement inutile occasionnel.
+          default: false
+          selector:
+            boolean: {}
+
+trigger_variables:
+  # v5.6 : necessaire pour le enabled: du trigger watchdog_periodic --
+  # ce champ est evalue au chargement de l'automation, avant que le bloc
+  # variables: (evalue par run) n'existe. Seul trigger_variables: est visible
+  # a ce moment-la.
+  tv_max_age_minutes: !input max_age_minutes
+
+variables:
+  numeric_entity: !input numeric_entity
+  numeric_above: !input numeric_above
+  state_entity: !input state_entity
+  alert_state: !input alert_state
+  notify_entity: !input notify_entity
+  critical_alert: !input critical_alert
+  alert_title: !input alert_title
+  alert_message: !input alert_message
+  resolved_title: !input resolved_title
+  resolved_message: !input resolved_message
+  repeat_interval: !input repeat_interval
+  max_age_minutes: !input max_age_minutes
+  age_entity: !input age_entity
+  watchdog_title: !input watchdog_title
+  watchdog_message: !input watchdog_message
+  watchdog_check_frequency: !input watchdog_check_frequency
+  # Intervalle réel en minutes derriere le select '/5', '/15', '/30'
+  watchdog_check_minutes: "{{ watchdog_check_frequency | replace('/', '') | int(15) }}"
+  auto_reload_integration: !input auto_reload_integration
+  # Normalisation : chaque champ peut contenir une string (anciennes
+  # instances, avant le passage a multiple: true) ou une liste (nouvelles
+  # instances / multi-capteurs). On uniformise en liste partout ensuite.
+  numeric_list: >
+    {{ numeric_entity if numeric_entity is sequence and numeric_entity is not string
+       else ([numeric_entity] if numeric_entity else []) }}
+  state_list: >
+    {{ state_entity if state_entity is sequence and state_entity is not string
+       else ([state_entity] if state_entity else []) }}
+  # Entité(s) surveillée(s) (numérique ou état, mutuellement exclusif)
+  watched_entities: >
+    {{ numeric_list if numeric_list | length > 0 else state_list }}
+  # Entité(s) dont l'âge est mesuré par le watchdog et l'auto-réparation
+  aged_entities: "{{ age_entity if age_entity | length > 0 else watched_entities }}"
+  # Secondes totales de l'intervalle — calculé une fois, utilisé dans while
+  repeat_seconds: >
+    {{ (repeat_interval.hours | default(0)) * 3600
+       + (repeat_interval.minutes | default(0)) * 60
+       + (repeat_interval.seconds | default(0)) }}
+  # Payload iOS critique (bypass silencieux) — vide si non active
+  critical_data: >
+    {{ {'push': {'sound': {'name': 'default', 'critical': 1, 'volume': 1.0}}} if critical_alert else {} }}
+  # data.data commun a tous les envois critiques : critique (si actif) + bouton OK
+  notify_data: >
+    {{ dict(critical_data, actions=[{'action': 'DISMISS', 'title': 'OK'}]) }}
+
+  # ── Alerte critique — mécanisme de contournement ──────────────────────
+  # notify.send_message n'accepte que title/message (schema
+  # fixe). Les 2 emplacements ci-dessous permettent de router
+  # UNE personne a la fois vers le service legacy notify.mobile_app_xxx
+  # (seul chemin qui accepte encore un payload critique + bouton actionnable),
+  # en l'excluant de l'envoi generique pour eviter un double envoi.
+  critical_push_service_1: !input critical_push_service_1
+  critical_push_notify_entity_1: !input critical_push_notify_entity_1
+  critical_push_service_2: !input critical_push_service_2
+  critical_push_notify_entity_2: !input critical_push_notify_entity_2
+  critical_slot_1_active: >
+    {{ critical_alert and (critical_push_service_1 | default([]) | length > 0)
+       and (critical_push_notify_entity_1 | default([]) | length > 0) }}
+  critical_slot_2_active: >
+    {{ critical_alert and (critical_push_service_2 | default([]) | length > 0)
+       and (critical_push_notify_entity_2 | default([]) | length > 0) }}
+  # notify_entity, sans les personnes deja couvertes par le chemin critique
+  # (utilise pour l'alerte/le rappel uniquement — resolu/watchdog gardent
+  # notify_entity tel quel, l'alerte critique ne les concerne pas)
+  notify_entity_generic: >
+    {% set excluded = (
+         [critical_push_notify_entity_1] if critical_slot_1_active else []
+       ) + (
+         [critical_push_notify_entity_2] if critical_slot_2_active else []
+       ) %}
+    {{ notify_entity | reject('in', excluded) | list }}
+
+trigger:
+  # Trigger numérique — une des valeurs dépasse le seuil
+  # Si numeric_entity est vide ([]), ce trigger ne se déclenche jamais
+  - trigger: numeric_state
+    entity_id: !input numeric_entity
+    above: !input numeric_above
+    for: !input confirmation_delay
+    id: alert_numeric
+
+  # Trigger état — une entité passe à l'état déclencheur
+  # Si state_entity est vide ([]), ce trigger ne se déclenche jamais
+  - trigger: state
+    entity_id: !input state_entity
+    to: !input alert_state
+    for: !input confirmation_delay
+    id: alert_state
+
+  # v5.9 : les declencheurs resolved_numeric / resolved_state ont ete
+  # SUPPRIMES, ainsi que leur branche. Le retour a la normale est desormais
+  # emis par le run qui a envoye l'alerte, a la sortie de sa boucle de
+  # rappel. Un declencheur separe ne pouvait pas savoir si une alerte avait
+  # precede : il annoncait "tout va bien" pour des alertes jamais emises.
+  # Les memes evenements restent captes, inline, par le wait_for_trigger de
+  # la boucle -- meme signal, mais lu par le run qui a le contexte.
+
+  # Trigger capteur unavailable/unknown
+  - trigger: state
+    entity_id: !input numeric_entity
+    to:
+      - unavailable
+      - unknown
+    for:
+      minutes: 5
+    id: watchdog_unavailable_numeric
+
+  - trigger: state
+    entity_id: !input state_entity
+    to:
+      - unavailable
+      - unknown
+    for:
+      minutes: 5
+    id: watchdog_unavailable_state
+
+  # Trigger watchdog périodique — vérifie l'âge des données
+  # v5.6 : desactive au chargement si aucun watchdog n'est configure
+  # (max_age_minutes: 0, defaut) -- evite un time_pattern qui tourne pour
+  # rien et ecrase l'historique de traces (5 max) sur les instances sans
+  # watchdog. Sans effet sur les instances qui en ont un.
+  - trigger: time_pattern
+    minutes: !input watchdog_check_frequency
+    enabled: "{{ tv_max_age_minutes | int(0) > 0 }}"
+    id: watchdog_periodic
+
+  # v5.11 : reprise au demarrage de HA. Un declencheur numeric_state doit
+  # observer la valeur du cote non-declenchant pour s'armer ; apres un
+  # redemarrage avec le capteur deja hors seuil il ne s'arme jamais et
+  # l'alerte ne repart PLUS JAMAIS.
+  - trigger: homeassistant
+    event: start
+    id: demarrage
+
+condition: []
+
+action:
+  - choose:
+
+    # ── Alerte déclenchée ─────────────────────────────────────────────────
+    - conditions:
+        - condition: trigger
+          id:
+            - alert_numeric
+            - alert_state
+            - demarrage
+        # v5.11 : au demarrage, le declencheur ne porte aucune information sur
+        # le capteur -- il faut verifier ici qu'au moins un est hors seuil.
+        # Sur alert_numeric / alert_state cette condition est vraie par
+        # construction (c'est le for: qui vient de la garantir), donc elle ne
+        # change rien pour eux.
+        - condition: template
+          value_template: >
+            {% if numeric_list | length > 0 %}
+              {{ numeric_list | map('states') | map('float', -1000000)
+                 | select('gt', numeric_above | float(0)) | list | length > 0 }}
+            {% else %}
+              {{ state_list | select('is_state', alert_state) | list | length > 0 }}
+            {% endif %}
+      sequence:
+        # v5.11 : au demarrage il n'y a AUCUN historique, donc pas de for:.
+        # On rejoue le delai de confirmation ici puis on reconfirme, pour ne
+        # pas alerter a chaque reboot sur un capteur momentanement hors seuil.
+        # Sur les autres declencheurs le for: a deja fait ce travail, donc ce
+        # bloc est saute et n'ajoute aucun delai.
+        - if:
+            - condition: trigger
+              id: demarrage
+          then:
+            - delay: !input confirmation_delay
+            - condition: template
+              value_template: >
+                {% if numeric_list | length > 0 %}
+                  {{ numeric_list | map('states') | map('float', -1000000)
+                     | select('gt', numeric_above | float(0)) | list | length > 0 }}
+                {% else %}
+                  {{ state_list | select('is_state', alert_state) | list | length > 0 }}
+                {% endif %}
+        - action: notify.send_message
+          continue_on_error: true
+          target:
+            entity_id: "{{ notify_entity_generic }}"
+          data:
+            title: !input alert_title
+            message: !input alert_message
+
+        # Chemin critique par personne — voir note technique sur
+        # critical_push_service_1/2 plus haut. Templated service name
+        # deliberement assume ici : notify.send_message ne peut pas
+        # transporter le payload critique, c'est le seul mecanisme HA qui
+        # le peut encore (service legacy par appareil, pas une entite).
+        - if:
+            - condition: template
+              value_template: "{{ critical_slot_1_active }}"
+          then:
+            - action: "notify.{{ states(critical_push_service_1) }}"
+              data:
+                title: !input alert_title
+                message: !input alert_message
+                data: "{{ notify_data }}"
+              continue_on_error: true
+        - if:
+            - condition: template
+              value_template: "{{ critical_slot_2_active }}"
+          then:
+            - action: "notify.{{ states(critical_push_service_2) }}"
+              data:
+                title: !input alert_title
+                message: !input alert_message
+                data: "{{ notify_data }}"
+              continue_on_error: true
+
+        - repeat:
+            # v5.9 : la garde "repeat_seconds > 0" a ete retiree d'ici. La
+            # boucle doit tourner meme quand la repetition est coupee, sinon
+            # le run se termine avant d'avoir vu le retour a la normale --
+            # et c'est lui, desormais, qui doit l'annoncer. La repetition
+            # reste desactivable : c'est le if interne qui decide d'envoyer
+            # un rappel ou non.
+            while:
+              - condition: template
+                value_template: >
+                  {% if numeric_list | length > 0 %}
+                    {{ numeric_list | map('states') | map('float', -1000000)
+                       | select('gt', numeric_above | float(0)) | list | length > 0 }}
+                  {% else %}
+                    {{ state_list | select('is_state', alert_state) | list | length > 0 }}
+                  {% endif %}
+            sequence:
+              - wait_for_trigger:
+                  - trigger: numeric_state
+                    entity_id: !input numeric_entity
+                    below: !input numeric_above
+                  - trigger: state
+                    entity_id: !input state_entity
+                    from: !input alert_state
+                # v5.9 : exprime en secondes au lieu de !input repeat_interval,
+                # pour pouvoir retomber sur 24h quand la repetition est coupee.
+                # La boucle attend alors la resolution sans rien envoyer.
+                timeout: "{{ repeat_seconds if repeat_seconds > 0 else 86400 }}"
+                continue_on_timeout: true
+              # v5.9 : un if, PAS un condition. Un condition faux arretait
+              # TOUT le script -- c'etait la seule sortie de boucle, et c'est
+              # ce qui rendait impossible d'ajouter quoi que ce soit apres.
+              # Avec un if, la sequence se termine normalement, le while se
+              # reevalue, la boucle sort proprement, et le run atteint enfin
+              # le retour a la normale.
+              - if:
+                  - condition: template
+                    value_template: "{{ repeat_seconds > 0 }}"
+                  - condition: template
+                    value_template: >
+                      {% if numeric_list | length > 0 %}
+                        {{ numeric_list | map('states') | map('float', -1000000)
+                           | select('gt', numeric_above | float(0)) | list | length > 0 }}
+                      {% else %}
+                        {{ state_list | select('is_state', alert_state) | list | length > 0 }}
+                      {% endif %}
+                then:
+                  - action: notify.send_message
+                    continue_on_error: true
+                    target:
+                      entity_id: "{{ notify_entity_generic }}"
+                    data:
+                      title: !input alert_title
+                      message: !input alert_message
+
+                  - if:
+                      - condition: template
+                        value_template: "{{ critical_slot_1_active }}"
+                    then:
+                      - action: "notify.{{ states(critical_push_service_1) }}"
+                        data:
+                          title: !input alert_title
+                          message: !input alert_message
+                          data: "{{ notify_data }}"
+                        continue_on_error: true
+                  - if:
+                      - condition: template
+                        value_template: "{{ critical_slot_2_active }}"
+                    then:
+                      - action: "notify.{{ states(critical_push_service_2) }}"
+                        data:
+                          title: !input alert_title
+                          message: !input alert_message
+                          data: "{{ notify_data }}"
+                        continue_on_error: true
+
+        # ── Retour à la normale — émis par le run qui a alerté (v5.9) ──────
+        # La boucle ci-dessus ne sort QUE lorsque plus aucun capteur n'est en
+        # alerte. On est donc, par construction, dans le seul cas ou un retour
+        # a la normale a un sens : une alerte a bien ete envoyee, et elle est
+        # terminee. Aucun helper, aucun drapeau a armer ni a remettre a zero,
+        # rien qui puisse rester bloque : c'est le meme run qui a alerte qui
+        # annonce la fin.
+        #
+        # La garde has_value distingue "repasse sous le seuil" de "le capteur
+        # est mort". Sans elle, un capteur qui part en unavailable fait sortir
+        # la boucle (map('float', -1000000) le place sous le seuil) et on
+        # enverrait un rassurant "tout va bien" sur un capteur silencieux.
+        # C'est l'equivalent de la garde v4.1 de l'ancienne branche.
+        - if:
+            - condition: template
+              value_template: >
+                {{ resolved_title | length > 0
+                   and watched_entities | select('has_value') | list | length
+                       == watched_entities | length }}
+          then:
+            - action: notify.send_message
+              continue_on_error: true
+              target:
+                entity_id: !input notify_entity
+              data:
+                title: !input resolved_title
+                message: !input resolved_message
+
+    # ── Capteur unavailable/unknown ───────────────────────────────────────
+    - conditions:
+        - condition: trigger
+          id:
+            - watchdog_unavailable_numeric
+            - watchdog_unavailable_state
+        - condition: template
+          value_template: "{{ max_age_minutes > 0 }}"
+      sequence:
+        - action: notify.send_message
+          continue_on_error: true
+          target:
+            entity_id: !input notify_entity
+          data:
+            title: "{{ watchdog_title }}"
+            message: "{{ watchdog_message }}"
+
+    # ── Watchdog périodique — données trop anciennes ──────────────────────
+    - conditions:
+        - condition: trigger
+          id: watchdog_periodic
+        - condition: template
+          value_template: "{{ max_age_minutes > 0 }}"
+        - condition: template
+          value_template: >
+            {# Ne notifie qu'UNE fois par tranche de 24h tant que ça reste hors ligne,
+               au lieu de spammer a chaque verification periodique (toutes les
+               watchdog_check_frequency minutes). Des qu'un capteur franchit
+               max_age_minutes, la fenetre [max_age_minutes, max_age_minutes +
+               check_minutes[ notifie une fois, puis se tait jusqu'a la meme
+               fenetre 24h plus tard. #}
+            {% set ns = namespace(stale=false) %}
+            {% for e in aged_entities %}
+              {# v5.12 : last_reported, PAS last_updated, qui reste fige tant que la valeur ne change pas. #}
+              {% set stale_min = (now() - states[e].last_reported).total_seconds() / 60 %}
+              {% if stale_min > max_age_minutes and (stale_min - max_age_minutes) % 1440 < watchdog_check_minutes %}
+                {% set ns.stale = true %}
+              {% endif %}
+            {% endfor %}
+            {{ ns.stale }}
+      sequence:
+        - action: notify.send_message
+          continue_on_error: true
+          target:
+            entity_id: !input notify_entity
+          data:
+            title: "{{ watchdog_title }}"
+            message: "{{ watchdog_message }}"
+
+  # ── Auto-réparation (v5.5) — indépendante du choose ci-dessus ────────────
+  # Volontairement PAS une branche de plus dans le choose : le choose est
+  # mutuellement exclusif (une seule branche par declenchement), et la
+  # reparation (a 80% du seuil) doit pouvoir tourner sans empecher la vraie
+  # alerte watchdog (a 100%) de se declencher le meme cycle si besoin.
+  - if:
+      - condition: template
+        value_template: "{{ auto_reload_integration and max_age_minutes > 0 and trigger is defined and trigger.id == 'watchdog_periodic' }}"
+    then:
+      - repeat:
+          for_each: "{{ aged_entities }}"
+          sequence:
+            - if:
+                - condition: template
+                  value_template: >
+                    {% set reload_threshold = max_age_minutes * 0.8 %}
+                    {# v5.12 : last_reported, PAS last_updated. #}
+                    {% set stale_min = (now() - states[repeat.item].last_reported).total_seconds() / 60 %}
+                    {{ stale_min > reload_threshold and (stale_min - reload_threshold) % 1440 < watchdog_check_minutes }}
+              then:
+                - action: homeassistant.reload_config_entry
+                  target:
+                    entity_id: "{{ repeat.item }}"
+                  continue_on_error: true
+    alias: "Auto-reparation : recharge l'integration proprietaire avant que le watchdog n'alerte (opt-in, defaut false)"
+
+# v5.8 : parallel, PAS restart. Avec restart, chaque tick du trigger
+# time_pattern du watchdog redemarrait l'automation et tuait la boucle
+# repeat de rappel en vol -- la repetition d'alerte n'a jamais pu
+# fonctionner. Contrepartie sur les instances multi-capteurs : voir la description.
+mode: parallel
+max: 10

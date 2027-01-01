@@ -1,0 +1,489 @@
+blueprint:
+  name: Media Volume Lock
+  description: >
+    # 🔒 Media Volume Lock
+
+    **Version: 1.6**
+
+
+    Verrouille le volume d'un lecteur média (HomePod, enceinte AirPlay…) à une
+    valeur fixe, et le rétablit dès qu'il en dévie — dans un sens comme dans
+    l'autre. Coupe optionnellement la lecture quand un mode nuit est actif.
+
+
+    **Cas d'usage typique :** une enceinte dont le volume ne doit jamais
+    bouger, que la dérive vienne d'un capteur tactile défectueux, d'une
+    manipulation involontaire, ou d'une application tierce.
+
+
+    ## Les 4 mécanismes de correction
+
+    Ils sont complémentaires et se rattrapent mutuellement :
+
+
+    1. **Au démarrage de la lecture** — le volume est forcé dès que le lecteur
+    passe en lecture.
+
+
+    2. **À chaque changement de volume (événementiel)** — déclenchement sur
+    *chaque* valeur reçue, pas seulement au franchissement d'un seuil. C'est
+    volontairement plus agressif qu'un `numeric_state above/below`, qui laisse
+    passer la plupart des valeurs d'une rafale.
+
+
+    3. **Watchdog** — se déclenche si le volume reste hors cible *sans
+    interruption* pendant la durée configurée. Filet de sécurité si un
+    changement de volume n'a jamais produit d'événement côté Home Assistant :
+    événement perdu, redémarrage de HA, reconnexion de l'intégration laissant
+    une valeur obsolète.
+
+
+    4. **Au démarrage de Home Assistant** — le volume est vérifié après
+    `watchdog_seconds`. Un déclencheur `template` ne part que sur un passage à
+    vrai : une dérive déjà présente au démarrage lui échapperait.
+
+
+    ## ⚠️ Limite connue, à comprendre avant d'installer
+
+    Aucun de ces mécanismes ne peut gagner une course contre une **source
+    concurrente qui écrit en continu** — un doigt maintenu sur une surface
+    tactile, par exemple. Tant que le flux de nouvelles valeurs ne s'arrête
+    pas, chaque correction est écrasée par la valeur suivante avant d'avoir pu
+    se poser. La correction reprend immédiatement dès que le flux
+    s'arrête. Cette limite est structurelle (latence réseau vers l'appareil),
+    pas un défaut de réglage — ce blueprint protège contre les dérives
+    *persistantes*, pas contre les pics *transitoires* d'un geste actif.
+
+
+    ## Suspension pendant les annonces vocales
+
+    Si un helper « annonce en cours » est renseigné, toute correction est
+    suspendue tant qu'il est actif. Indispensable si un script d'annonce (TTS)
+    monte volontairement le volume : sans ça, le verrou et l'annonce se
+    battent, et la coupure du mode nuit peut tuer le message en plein milieu.
+
+
+    ## Alerte si le problème persiste vraiment
+
+    Optionnel : si le volume reste hors cible **sans
+    interruption** pendant une durée configurable, plus longue que celle du
+    watchdog, une lumière s'allume et/ou une notification part. Le principe :
+    la correction événementielle et le watchdog continuent d'agir
+    indépendamment (ils ne s'arrêtent jamais), mais si malgré ça le volume
+    reste bloqué en continu bien plus longtemps que ce qu'un geste humain
+    peut produire, c'est le signe d'un vrai problème matériel.
+
+
+    > **Réglage important** : mettre ce délai *au-dessus* du délai du
+    > watchdog (section 4). Comme les deux utilisent la même détection
+    > (« hors cible en continu »), un délai d'alerte plus court que le
+    > watchdog déclencherait l'alerte avant même que le watchdog n'ait eu sa
+    > chance d'agir — sur une simple manipulation un peu insistante, pas
+    > seulement sur une vraie panne.
+
+
+    ## Versions
+
+    - **1.6** : vérification du volume au démarrage de Home Assistant.
+    - **1.5** : une notification en panne n'empêche plus les suivantes de partir.
+    - **1.4** : accents corrigés dans la notification d'alerte.
+    - **1.3** : plus d'erreur si le lecteur perd son attribut `volume_level`.
+    - **1.2** : alerte optionnelle si le problème persiste.
+    - **1.1** : watchdog sans vérification à intervalle fixe.
+  domain: automation
+  source_url: https://github.com/lobdt/homeassistant-config/blob/main/blueprints/automation/lobdt/media_volume_lock.yaml
+
+  input:
+    section_player:
+      name: 1️⃣ Lecteur et volume
+      icon: mdi:speaker
+      collapsed: false
+      input:
+        media_player_entity:
+          name: Lecteur média
+          description: L'enceinte dont le volume doit rester verrouillé.
+          selector:
+            entity:
+              filter:
+                - domain: media_player
+
+        target_volume_pct:
+          name: Volume cible
+          description: >
+            La valeur à laquelle le volume est verrouillé, en pourcentage.
+            Toute déviation est corrigée vers cette valeur.
+          default: 25
+          selector:
+            number:
+              min: 1
+              max: 100
+              step: 1
+              unit_of_measurement: "%"
+              mode: slider
+
+    section_guards:
+      name: 2️⃣ Garde-fous
+      icon: mdi:shield-check-outline
+      collapsed: false
+      input:
+        tts_flag:
+          name: Helper « annonce vocale en cours » (optionnel)
+          description: >
+            Tant que ce booléen est actif, l'automation ne touche à rien.
+            À renseigner si un script d'annonce monte volontairement le volume.
+            Laisser vide si aucune annonce ne passe par ce lecteur.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: input_boolean
+
+        sleep_mode_flag:
+          name: Helper « mode nuit » (optionnel)
+          description: >
+            Quand ce booléen s'active pendant une lecture, ou quand une lecture
+            démarre alors qu'il est déjà actif, la lecture est mise en pause.
+            Laisser vide pour désactiver toute la logique de coupure nocturne.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: input_boolean
+
+    section_pause:
+      name: 3️⃣ Mise en pause automatique
+      icon: mdi:pause-octagon-outline
+      collapsed: true
+      input:
+        pause_delay_sleep_seconds:
+          name: Délai avant pause — mode nuit actif
+          description: >
+            Secondes d'attente avant de mettre en pause quand le mode nuit est
+            actif. 0 = coupure immédiate. Un court délai (2-3 s) laisse le temps
+            à une annonce déjà lancée de se terminer.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 60
+              step: 1
+              unit_of_measurement: s
+              mode: box
+
+        auto_pause_normal_minutes:
+          name: Pause automatique hors mode nuit
+          description: >
+            Minutes après le démarrage de la lecture avant mise en pause, quand
+            le mode nuit n'est PAS actif. **0 = désactivé** (le lecteur joue
+            aussi longtemps que voulu). Ne mettre une valeur que pour une
+            enceinte dédiée aux annonces courtes, jamais pour de l'écoute réelle.
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 240
+              step: 1
+              unit_of_measurement: min
+              mode: box
+
+    section_watchdog:
+      name: 4️⃣ Watchdog périodique
+      icon: mdi:timer-sync-outline
+      collapsed: true
+      input:
+        watchdog_seconds:
+          name: Durée avant rattrapage
+          description: >
+            Si le volume reste hors cible **sans interruption** pendant cette
+            durée, le watchdog force la correction. Ne se déclenche donc que
+            si la correction événementielle a échoué ou n'a jamais eu lieu
+            (événement perdu, redémarrage, intégration déconnectée).
+          default: 30
+          selector:
+            number:
+              min: 10
+              max: 300
+              step: 5
+              unit_of_measurement: s
+              mode: box
+
+    section_alert:
+      name: 5️⃣ Alerte si panne persistante (optionnel)
+      icon: mdi:alert-octagon-outline
+      collapsed: true
+      input:
+        escalation_seconds:
+          name: Délai avant alerte de panne
+          description: >
+            Si le volume reste hors cible SANS INTERRUPTION pendant cette
+            durée, déclenche l'alerte visuelle/notification ci-dessous — en
+            plus de la correction normale, qui continue d'agir
+            indépendamment et ne s'arrête jamais. À régler au-dessus du délai
+            du watchdog (section 4) : voir l'avertissement plus haut dans
+            cette page.
+          default: 300
+          selector:
+            number:
+              min: 1
+              max: 1800
+              step: 1
+              unit_of_measurement: s
+              mode: slider
+
+        alert_light_entity:
+          name: Lumière d'alerte (optionnel)
+          description: >
+            S'allume à 100% si le délai ci-dessus est atteint. Laisser vide
+            pour désactiver l'alerte visuelle.
+          default: ""
+          selector:
+            entity:
+              filter:
+                - domain: light
+
+        alert_notify_targets:
+          name: Notifications d'alerte (optionnel)
+          description: >
+            Envoie un message à chacune de ces entités si le délai ci-dessus
+            est atteint. Laisser vide pour désactiver. Exemple : un canal
+            ntfy critique et une entité email.
+          default: []
+          selector:
+            entity:
+              multiple: true
+              filter:
+                - domain: notify
+
+# Variables dédiées aux triggers : un `!input` ne peut pas être utilisé
+# directement dans un template, et le bloc `variables:` classique n'est pas
+# disponible au moment de l'évaluation des triggers.
+trigger_variables:
+  tv_media_player_entity: !input media_player_entity
+  tv_target_volume_pct: !input target_volume_pct
+
+variables:
+  media_player_entity: !input media_player_entity
+  target_volume_pct: !input target_volume_pct
+  tts_flag: !input tts_flag
+  sleep_mode_flag: !input sleep_mode_flag
+  auto_pause_normal_minutes: !input auto_pause_normal_minutes
+  alert_light_entity: !input alert_light_entity
+  alert_notify_targets: !input alert_notify_targets
+  escalation_seconds: !input escalation_seconds
+
+triggers:
+  - trigger: state
+    entity_id: !input media_player_entity
+    to: playing
+    id: playing
+
+  - trigger: state
+    entity_id: !input media_player_entity
+    attribute: volume_level
+    id: vol_drift
+
+  - trigger: state
+    entity_id: !input sleep_mode_flag
+    to: "on"
+    id: sleep_on
+
+  # v1.6 — Reprise au demarrage. Les deux declencheurs `template` ci-dessous
+  # ne s'arment PAS si leur template est deja vrai au moment ou ils sont
+  # attaches. Sans ce
+  # declencheur, un volume deja hors cible au demarrage de HA n'etait jamais
+  # corrige — ni par le watchdog, ni par l'escalade — et il ne restait que la
+  # derive evenementielle, qui exige un NOUVEAU changement de volume.
+  - trigger: homeassistant
+    event: start
+    id: demarrage
+
+  # Watchdog : se déclenche UNIQUEMENT si le volume reste hors cible en continu
+  # pendant la durée configurée. Un `time_pattern` ferait le même travail, mais
+  # créerait une exécution (et une trace) à chaque intervalle même quand tout va
+  # bien — ce qui noie l'historique de traces, limité à 5 par automation, et rend
+  # tout débogage impossible. Ici, une trace = un vrai problème.
+  - trigger: template
+    value_template: >
+      {% set v = state_attr(tv_media_player_entity, 'volume_level') %}
+      {{ states(tv_media_player_entity) in ['playing', 'paused', 'idle']
+         and v is not none
+         and (v - (tv_target_volume_pct | float(25) / 100)) | abs > 0.001 }}
+    for:
+      seconds: !input watchdog_seconds
+    id: watchdog
+
+  # Alerte de panne : meme detection que le watchdog, mais avec un delai
+  # nettement plus long. Ne peut se declencher que si le probleme persiste
+  # bien au-dela de ce qu'un geste humain (meme un maintien continu du
+  # tactile) produit en pratique.
+  - trigger: template
+    value_template: >
+      {% set v = state_attr(tv_media_player_entity, 'volume_level') %}
+      {{ states(tv_media_player_entity) in ['playing', 'paused', 'idle']
+         and v is not none
+         and (v - (tv_target_volume_pct | float(25) / 100)) | abs > 0.001 }}
+    for:
+      seconds: !input escalation_seconds
+    id: critical
+
+conditions:
+  # Suspension totale pendant une annonce vocale (si le helper est renseigné).
+  - condition: template
+    value_template: >
+      {{ tts_flag | count == 0
+         or expand(tts_flag) | selectattr('state', 'eq', 'on') | list | count == 0 }}
+
+actions:
+  - choose:
+      # ── Dérive de volume (événementiel) ────────────────────────────────
+      - alias: Volume devie hors cible - correction immediate
+        conditions:
+          - condition: trigger
+            id: vol_drift
+          - condition: template
+            value_template: >
+              {% set v = state_attr(media_player_entity, 'volume_level') %}
+              {{ v is not none
+                 and (v - (target_volume_pct | float(25) / 100)) | abs > 0.001 }}
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: !input media_player_entity
+            data:
+              volume_level: "{{ target_volume_pct | float(25) / 100 }}"
+
+      # ── Watchdog periodique ────────────────────────────────────────────
+      - alias: Watchdog - rattrape une derive dont l'evenement s'est perdu
+        conditions:
+          - condition: trigger
+            id:
+              - watchdog
+              - demarrage
+        sequence:
+          # v1.6 — au demarrage seulement : laisser l'integration du lecteur
+          # se connecter avant de juger. Quand HA annonce `start`, elle
+          # peut encore etre en cours de connexion et l'entite `unavailable` ;
+          # la verification tomberait alors dans le vide. On reutilise
+          # watchdog_seconds plutot qu'une valeur en dur : c'est deja le delai
+          # que l'instance juge acceptable avant de corriger.
+          - if:
+              - condition: trigger
+                id: demarrage
+            then:
+              - delay:
+                  seconds: !input watchdog_seconds
+          # La verification est DANS la sequence et non dans `conditions:`,
+          # parce qu'elle doit etre faite APRES le delai. Pour le declencheur
+          # watchdog le comportement est inchange : il l'evalue juste un cran
+          # plus tard, et une condition fausse arrete la sequence.
+          - condition: template
+            value_template: >
+              {% set st = states(media_player_entity) %}
+              {% set v = state_attr(media_player_entity, 'volume_level') %}
+              {{ st in ['playing', 'paused', 'idle']
+                 and v is not none
+                 and (v - (target_volume_pct | float(25) / 100)) | abs > 0.001 }}
+          - action: media_player.volume_set
+            target:
+              entity_id: !input media_player_entity
+            data:
+              volume_level: "{{ target_volume_pct | float(25) / 100 }}"
+
+      # ── Demarrage de lecture ───────────────────────────────────────────
+      - alias: Lecture demarree - force le volume puis gere la pause auto
+        conditions:
+          - condition: trigger
+            id: playing
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: !input media_player_entity
+            data:
+              volume_level: "{{ target_volume_pct | float(25) / 100 }}"
+          - choose:
+              # Mode nuit deja actif au demarrage -> pause
+              - alias: Mode nuit deja actif
+                conditions:
+                  - condition: template
+                    value_template: >
+                      {{ sleep_mode_flag | count > 0
+                         and expand(sleep_mode_flag)
+                             | selectattr('state', 'eq', 'on') | list | count > 0 }}
+                sequence:
+                  - delay:
+                      seconds: !input pause_delay_sleep_seconds
+                  - action: media_player.media_pause
+                    target:
+                      entity_id: !input media_player_entity
+              # Hors mode nuit -> pause auto seulement si configuree
+              - alias: Hors mode nuit et pause auto configuree
+                conditions:
+                  - condition: template
+                    value_template: "{{ auto_pause_normal_minutes | int(0) > 0 }}"
+                sequence:
+                  - delay:
+                      minutes: !input auto_pause_normal_minutes
+                  - action: media_player.media_pause
+                    target:
+                      entity_id: !input media_player_entity
+
+      # ── Le mode nuit s'active pendant la lecture ───────────────────────
+      - alias: Mode nuit active pendant la lecture - pause
+        conditions:
+          - condition: trigger
+            id: sleep_on
+          - condition: state
+            entity_id: !input media_player_entity
+            state: playing
+        sequence:
+          - delay:
+              seconds: !input pause_delay_sleep_seconds
+          - action: media_player.media_pause
+            target:
+              entity_id: !input media_player_entity
+
+      # ── Panne persistante (v1.2) ───────────────────────────────────────
+      # Purement informatif : ne corrige rien elle-meme (le watchdog et le
+      # trigger evenementiel continuent d'agir independamment). Alerte
+      # seulement si une lumiere et/ou une notification ont ete configurees.
+      - alias: Deviation persistante - alerte visuelle et notification
+        conditions:
+          - condition: trigger
+            id: critical
+        sequence:
+          - if:
+              - condition: template
+                value_template: "{{ alert_light_entity not in [none, ''] }}"
+            then:
+              - action: light.turn_on
+                target:
+                  entity_id: "{{ alert_light_entity }}"
+                data:
+                  brightness_pct: 100
+          - repeat:
+              for_each: "{{ alert_notify_targets }}"
+              sequence:
+                # continue_on_error indispensable : un for_each fait des appels
+                # SUCCESSIFS, une erreur sur le premier destinataire
+                # empecherait les suivants de recevoir l'alerte.
+                - action: notify.send_message
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ repeat.item }}"
+                  data:
+                    title: "⚠️ Volume bloqué"
+                    message: >
+                      {{ state_attr(media_player_entity, 'friendly_name')
+                         or media_player_entity }} : le volume reste hors de
+                      sa valeur verrouillée ({{ target_volume_pct }}%) depuis
+                      plus de {{ escalation_seconds }} secondes sans
+                      interruption. À vérifier.
+
+# parallel : une correction de volume ne doit jamais etre jetee parce qu'une
+# autre instance tourne encore (les delais de pause peuvent durer plusieurs
+# minutes). max eleve car chaque correction ne dure que ~50-90 ms : en rafale,
+# un max trop bas fait silencieusement tomber des declenchements.
+mode: parallel
+max: 100

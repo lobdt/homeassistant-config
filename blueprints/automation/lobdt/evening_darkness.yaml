@@ -1,0 +1,165 @@
+blueprint:
+  name: Evening Darkness
+  description: >
+    # 🌆 Quand il fait vraiment sombre dehors, le soir
+
+    **Version: 1.0**
+
+
+    Lance une action, une seule fois par soir, quand un capteur de lumière
+    extérieur passe sous un seuil. Prévu pour fermer des stores.
+
+
+    **Quand l'action part :**
+
+    1. Le soir seulement : soleil en descente et sous la hauteur de départ.
+    2. Dès que la lumière reste sous le seuil pendant le délai de confirmation.
+    3. Au plus tard à la hauteur limite du soleil, même si le capteur est en panne.
+    4. Une seule fois par soir : un store rouvert à la main reste ouvert.
+
+
+    **Redémarrage de Home Assistant :** si l'action aurait dû partir pendant
+    l'arrêt, elle part au démarrage, sauf si elle a déjà été faite ce soir ou
+    si la nuit est trop avancée.
+
+
+    **À savoir :** lancer l'automatisation à la main l'après-midi ou le soir
+    compte comme la fermeture du soir.
+  domain: automation
+  author: lobdt
+  source_url: https://github.com/lobdt/homeassistant-config/blob/main/blueprints/automation/lobdt/evening_darkness.yaml
+  homeassistant:
+    min_version: 2024.10.0
+  input:
+    light_section:
+      name: Lumière
+      icon: mdi:weather-sunset-down
+      input:
+        illuminance_sensor:
+          name: Capteur de lumière extérieur
+          selector:
+            entity:
+              filter:
+                - domain: sensor
+                  device_class: illuminance
+        illuminance_threshold:
+          name: Seuil
+          description: L'action part quand la lumière passe sous cette valeur.
+          selector:
+            number:
+              min: 1
+              max: 5000
+              unit_of_measurement: lx
+              mode: box
+        confirmation_delay:
+          name: Confirmation
+          description: >
+            Durée pendant laquelle la lumière doit rester sous le seuil. Prendre
+            un peu plus que l'intervalle entre deux mesures du capteur, pour
+            qu'une seule mesure fausse ne déclenche rien.
+          default:
+            minutes: 6
+          selector:
+            duration:
+    action_section:
+      name: Action
+      icon: mdi:window-shutter
+      input:
+        evening_actions:
+          name: Que faire quand il fait sombre
+          selector:
+            action:
+    sun_section:
+      name: Hauteur du soleil
+      icon: mdi:sun-angle-outline
+      collapsed: true
+      input:
+        start_elevation:
+          name: Départ
+          description: Au-dessus de cette hauteur, rien ne part, même par gros orage.
+          default: 5
+          selector:
+            number:
+              min: -5
+              max: 20
+              step: 0.5
+              unit_of_measurement: °
+        latest_elevation:
+          name: Au plus tard
+          description: À cette hauteur, l'action part même sans mesure de lumière.
+          default: -6
+          selector:
+            number:
+              min: -12
+              max: 5
+              step: 0.5
+              unit_of_measurement: °
+        end_elevation:
+          name: Fin du rattrapage
+          description: >
+            Sous cette hauteur, un démarrage de Home Assistant ne déclenche plus
+            rien. Doit être plus bas que « Au plus tard ».
+          default: -9
+          selector:
+            number:
+              min: -18
+              max: 0
+              step: 0.5
+              unit_of_measurement: °
+
+mode: single
+max_exceeded: silent
+
+trigger_variables:
+  sensor: !input illuminance_sensor
+  threshold: !input illuminance_threshold
+  start: !input start_elevation
+
+triggers:
+  # Les deux conditions ensemble dans un seul déclencheur : la confirmation vaut
+  # aussi quand il faisait déjà sombre avant le début du soir.
+  - alias: C'est le soir et il fait sombre, confirmé
+    trigger: template
+    value_template: >
+      {% set lux = states(sensor) | float(none) %}
+      {{ lux is not none and lux < threshold
+         and state_attr('sun.sun', 'elevation') | float(90) < start }}
+    for: !input confirmation_delay
+  - alias: Limite au plus tard
+    trigger: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    below: !input latest_elevation
+  - alias: Rattrapage au démarrage
+    trigger: homeassistant
+    event: start
+
+conditions:
+  - alias: C'est le soir
+    condition: numeric_state
+    entity_id: sun.sun
+    attribute: elevation
+    below: !input start_elevation
+    above: !input end_elevation
+  - alias: Le soleil descend
+    condition: state
+    entity_id: sun.sun
+    attribute: rising
+    state: false
+  - alias: Il fait sombre, ou la limite est passée
+    condition: or
+    conditions:
+      - condition: numeric_state
+        entity_id: !input illuminance_sensor
+        below: !input illuminance_threshold
+      - condition: numeric_state
+        entity_id: sun.sun
+        attribute: elevation
+        below: !input latest_elevation
+  - alias: Pas encore fait ce soir
+    condition: template
+    value_template: >
+      {{ this.attributes.last_triggered is none
+         or this.attributes.last_triggered < today_at('12:00') }}
+
+actions: !input evening_actions
