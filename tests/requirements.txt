@@ -1,5 +1,5 @@
-# Versions exactes de Home Assistant 2026.10.4, la dernière que l'outil de test connaît.
--c https://raw.githubusercontent.com/home-assistant/core/2026.10.4/homeassistant/package_constraints.txt
-pytest-homeassistant-custom-component==0.13.375
-pytest-xdist
+# L'outil de test officiel de Home Assistant : son numéro est celui de la version testée.
+# Changer les deux numéros ensemble à chaque mise à jour.
+-c https://raw.githubusercontent.com/home-assistant/core/2026.12.4/homeassistant/package_constraints.txt
+pytest-homeassistant==2026.12.4
 pytest-timeout

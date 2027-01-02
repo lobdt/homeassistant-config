@@ -14,7 +14,7 @@ import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.setup import async_setup_component
 from homeassistant.util import yaml as yaml_util
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
+from pytest_homeassistant.common import async_fire_time_changed
 
 REPO = pathlib.Path(__file__).parent.parent
 BLUEPRINT = pathlib.Path(
