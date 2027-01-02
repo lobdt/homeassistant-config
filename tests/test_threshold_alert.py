@@ -118,6 +118,12 @@ class Banc:
         return [round(h, 1) for h, t in self.messages if t == titre]
 
 
+@pytest.fixture(autouse=True, params=["12:00:14", "12:11:14"])
+def depart(request, freezer) -> None:
+    """Départ fixe. Le premier fait tomber un contrôle pile sur la limite d'âge."""
+    freezer.move_to(f"2027-01-02 {request.param}")
+
+
 @pytest.fixture
 async def banc(hass: HomeAssistant, freezer, tmp_path):
     hass.config.config_dir = str(tmp_path)
