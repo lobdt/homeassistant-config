@@ -44,11 +44,18 @@ class Banc:
         self.hass = hass
         self.freezer = freezer
         self.messages: list[tuple[float, str]] = []
+        self.telephones: list[dict] = []
+        self.pendant_envoi = lambda: None
         hass.services.async_register("notify", "send_message", self._recevoir)
+        hass.services.async_register("notify", "foyer", self._sonner)
 
     async def _recevoir(self, appel: ServiceCall) -> None:
         assert set(appel.data["entity_id"]) == {"notify.a", "notify.b"}
         self.messages.append((self.heure, appel.data["title"]))
+        self.pendant_envoi()
+
+    async def _sonner(self, appel: ServiceCall) -> None:
+        self.telephones.append(dict(appel.data))
 
     @property
     def heure(self) -> float:
@@ -242,3 +249,60 @@ async def test_auto_reparation(banc, champ, rechargee) -> None:
     )
     await banc.attendre(22 * HEURE)
     assert recharges == [[rechargee]]
+
+
+# --- Téléphones : un service à part, seul à porter l'alerte critique --------
+
+CRITIQUE = {"sound": {"name": "default", "critical": 1, "volume": 1.0}}
+
+
+@pytest.mark.parametrize("critique", [True, False])
+async def test_telephones(banc, critique) -> None:
+    """Critique pour l'alerte et ses rappels, jamais pour la fin."""
+    await banc.demarrer(
+        state_entity=[DEFAUT],
+        notify_service="notify.foyer",
+        critical_alert=critique,
+        confirmation_delay={"seconds": 10},
+        repeat_interval={"minutes": 15},
+    )
+    banc.etat(DEFAUT, "on")
+    await banc.attendre(16 * MINUTE, pas=10)
+    banc.etat(DEFAUT, "off")
+    await banc.attendre(1 * MINUTE, pas=10)
+    assert [a["title"] for a in banc.telephones] == ["alerte", "alerte", "fini"]
+    for alerte in banc.telephones[:2]:
+        assert alerte["data"].get("push") == (CRITIQUE if critique else None)
+        assert ("actions" in alerte["data"]) is critique
+    assert "data" not in banc.telephones[2]
+    assert [t for _, t in banc.messages] == ["alerte", "alerte", "fini"]
+
+
+async def test_telephones_seuls(banc) -> None:
+    await banc.demarrer(**DETECTEUR, notify_entity=[], notify_service="notify.foyer")
+    banc.etat(DEFAUT, "unavailable")
+    await banc.attendre(10 * MINUTE, pas=30)
+    assert [a["title"] for a in banc.telephones] == ["muet"]
+    assert banc.messages == []
+
+
+async def test_sans_rappel(banc) -> None:
+    await banc.demarrer(
+        state_entity=[DEFAUT],
+        confirmation_delay={"seconds": 10},
+        repeat_interval={"minutes": 0},
+    )
+    banc.etat(DEFAUT, "on")
+    await banc.attendre(26 * HEURE)
+    banc.etat(DEFAUT, "off")
+    await banc.attendre(1 * MINUTE, pas=10)
+    assert [t for _, t in banc.messages] == ["alerte", "fini"]
+
+
+async def test_alerte_finie_pendant_l_envoi(banc) -> None:
+    """Le retour à la normale n'attend pas le rappel suivant."""
+    await banc.demarrer(**DETECTEUR)
+    banc.pendant_envoi = lambda: banc.etat(DEFAUT, "off")
+    banc.etat(DEFAUT, "on")
+    await banc.attendre(1 * MINUTE, pas=10)
+    assert [t for _, t in banc.messages] == ["alerte", "fini"]

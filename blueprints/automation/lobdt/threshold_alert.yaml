@@ -3,7 +3,7 @@ blueprint:
   description: >
     # 🔔 Threshold Alert & Repeat
 
-    **Version: 5.13**
+    **Version: 6.0**
 
 
     Envoie une notification répétée tant qu'un ou plusieurs capteurs dépassent
@@ -57,13 +57,16 @@ blueprint:
       n'est donc pas déclaré muet tant qu'il rapporte.
     - **Un canal en panne** (email, push…) n'arrête ni les autres canaux ni les
       rappels. L'erreur reste visible dans le journal.
-    - **Alerte critique iOS** : `notify.send_message` n'accepte que `title` et
-      `message`. L'alerte critique et le bouton OK passent donc par l'ancien
-      service `notify.mobile_app_xxx`, pour deux personnes au plus.
+    - **Téléphones et autres canaux** : `notify.send_message` n'accepte que
+      `title` et `message`. Les téléphones passent donc par leur propre
+      service (`notify.mobile_app_xxx`, ou un groupe de notification), seul à
+      accepter l'alerte critique et le bouton OK.
 
 
     **Versions :**
 
+    - **6.0** : un champ « Service des téléphones » remplace les quatre champs
+      `critical_push_*`. ⚠️ Instances à mettre à jour.
     - **5.13** : champ facultatif « Entité(s) dont l'âge est surveillé », pour
       les appareils dont l'entité d'alerte ne bouge presque jamais.
     - **5.12** : l'âge se mesure avec `last_reported` au lieu de `last_updated`.
@@ -161,13 +164,22 @@ blueprint:
       collapsed: false
       input:
 
-        notify_entity:
-          name: Entité(s) de notification
+        notify_service:
+          name: Service des téléphones (optionnel)
           description: >
-            Les entités notify à utiliser — visibles ici directement,
-            sans passer par un helper "groupe" séparé.
-            Ex: `notify.telephone_1`, `notify.telephone_2`,
-            `notify.alerte_maison`
+            Le service qui prévient les téléphones. Pour plusieurs personnes,
+            crée un groupe de notification et indique son service.
+
+            Ex: `notify.foyer`, `notify.mobile_app_telephone_1`
+          default: ""
+          selector:
+            text: {}
+
+        notify_entity:
+          name: Autres canaux (optionnel)
+          description: >
+            Entités notify prévenues en plus des téléphones, avec le titre et
+            le message seuls (email, ntfy…).
           default: []
           selector:
             entity:
@@ -177,67 +189,13 @@ blueprint:
         critical_alert:
           name: Alerte critique (bypass silencieux iOS)
           description: >
-            Si activé, ajoute le payload critique iOS (bypass du mode
-            silencieux/Ne pas déranger) sur les notifications d'alerte et
-            de rappel. Pertinent pour un problème actif nécessitant une
-            action immédiate (ex: fuite d'eau) — pas pour un frigo un peu
-            chaud.
-
-            ⚠️ Nécessite `critical_push_service_1`/`_2` ci-dessous pour
-            avoir un effet réel — `notify.send_message` (utilisé pour tout
-            le reste) ne supporte pas ce payload, voir note technique
-            plus bas.
+            Fait sonner les iPhone même en mode silencieux ou Ne pas déranger,
+            pour l'alerte et ses rappels. Pertinent pour un problème actif
+            nécessitant une action immédiate (ex: fuite d'eau) — pas pour un
+            frigo un peu chaud. Sans effet sur les autres canaux.
           default: false
           selector:
             boolean: {}
-
-        critical_push_service_1:
-          name: Service push critique — personne 1 (optionnel)
-          description: >
-            Pour que l'alerte critique/bouton OK fonctionne réellement (voir
-            ci-dessus), indique ici un helper `input_text` qui contient le
-            nom du service `notify.mobile_app_xxx` de cette personne — ex.
-            `input_text.service_push_1`. Laisser vide pour ne pas
-            utiliser ce mécanisme pour cette personne.
-          default: []
-          selector:
-            entity:
-              filter:
-                - domain: input_text
-
-        critical_push_notify_entity_1:
-          name: Entité normale correspondante — personne 1 (optionnel)
-          description: >
-            L'entité de `notify_entity` ci-dessus que `critical_push_service_1`
-            remplace (évite un double envoi à la même personne). Ex.
-            `notify.telephone_1`.
-          default: []
-          selector:
-            entity:
-              filter:
-                - domain: notify
-
-        critical_push_service_2:
-          name: Service push critique — personne 2 (optionnel)
-          description: >
-            Comme `critical_push_service_1`, pour une 2e personne. Ex.
-            `input_text.service_push_2`.
-          default: []
-          selector:
-            entity:
-              filter:
-                - domain: input_text
-
-        critical_push_notify_entity_2:
-          name: Entité normale correspondante — personne 2 (optionnel)
-          description: >
-            L'entité de `notify_entity` que `critical_push_service_2`
-            remplace. Ex. `notify.telephone_2`.
-          default: []
-          selector:
-            entity:
-              filter:
-                - domain: notify
 
         alert_title:
           name: Titre de l'alerte
@@ -392,6 +350,7 @@ variables:
   numeric_above: !input numeric_above
   state_entity: !input state_entity
   alert_state: !input alert_state
+  notify_service: !input notify_service
   notify_entity: !input notify_entity
   critical_alert: !input critical_alert
   alert_title: !input alert_title
@@ -426,39 +385,11 @@ variables:
     {{ (repeat_interval.hours | default(0)) * 3600
        + (repeat_interval.minutes | default(0)) * 60
        + (repeat_interval.seconds | default(0)) }}
-  # Payload iOS critique (bypass silencieux) — vide si non active
-  critical_data: >
-    {{ {'push': {'sound': {'name': 'default', 'critical': 1, 'volume': 1.0}}} if critical_alert else {} }}
-  # data.data commun a tous les envois critiques : critique (si actif) + bouton OK
-  notify_data: >
-    {{ dict(critical_data, actions=[{'action': 'DISMISS', 'title': 'OK'}]) }}
-
-  # ── Alerte critique — mécanisme de contournement ──────────────────────
-  # notify.send_message n'accepte que title/message (schema
-  # fixe). Les 2 emplacements ci-dessous permettent de router
-  # UNE personne a la fois vers le service legacy notify.mobile_app_xxx
-  # (seul chemin qui accepte encore un payload critique + bouton actionnable),
-  # en l'excluant de l'envoi generique pour eviter un double envoi.
-  critical_push_service_1: !input critical_push_service_1
-  critical_push_notify_entity_1: !input critical_push_notify_entity_1
-  critical_push_service_2: !input critical_push_service_2
-  critical_push_notify_entity_2: !input critical_push_notify_entity_2
-  critical_slot_1_active: >
-    {{ critical_alert and (critical_push_service_1 | default([]) | length > 0)
-       and (critical_push_notify_entity_1 | default([]) | length > 0) }}
-  critical_slot_2_active: >
-    {{ critical_alert and (critical_push_service_2 | default([]) | length > 0)
-       and (critical_push_notify_entity_2 | default([]) | length > 0) }}
-  # notify_entity, sans les personnes deja couvertes par le chemin critique
-  # (utilise pour l'alerte/le rappel uniquement — resolu/watchdog gardent
-  # notify_entity tel quel, l'alerte critique ne les concerne pas)
-  notify_entity_generic: >
-    {% set excluded = (
-         [critical_push_notify_entity_1] if critical_slot_1_active else []
-       ) + (
-         [critical_push_notify_entity_2] if critical_slot_2_active else []
-       ) %}
-    {{ notify_entity | reject('in', excluded) | list }}
+  # Alerte et rappels : son critique et bouton OK. Vide si l'option est coupée.
+  alert_data: >
+    {{ {'push': {'sound': {'name': 'default', 'critical': 1, 'volume': 1.0}},
+        'actions': [{'action': 'DISMISS', 'title': 'OK'}]}
+       if critical_alert else {} }}
 
 trigger:
   # Trigger numérique — une des valeurs dépasse le seuil
@@ -539,7 +470,8 @@ action:
         # Sur alert_numeric / alert_state cette condition est vraie par
         # construction (c'est le for: qui vient de la garantir), donc elle ne
         # change rien pour eux.
-        - condition: template
+        - &encore_en_alerte
+          condition: template
           value_template: >
             {% if numeric_list | length > 0 %}
               {{ numeric_list | map('states') | map('float', -1000000)
@@ -558,123 +490,54 @@ action:
               id: demarrage
           then:
             - delay: !input confirmation_delay
-            - condition: template
-              value_template: >
-                {% if numeric_list | length > 0 %}
-                  {{ numeric_list | map('states') | map('float', -1000000)
-                     | select('gt', numeric_above | float(0)) | list | length > 0 }}
-                {% else %}
-                  {{ state_list | select('is_state', alert_state) | list | length > 0 }}
-                {% endif %}
-        - action: notify.send_message
-          continue_on_error: true
-          target:
-            entity_id: "{{ notify_entity_generic }}"
-          data:
-            title: !input alert_title
-            message: !input alert_message
-
-        # Chemin critique par personne — voir note technique sur
-        # critical_push_service_1/2 plus haut. Templated service name
-        # deliberement assume ici : notify.send_message ne peut pas
-        # transporter le payload critique, c'est le seul mecanisme HA qui
-        # le peut encore (service legacy par appareil, pas une entite).
-        - if:
-            - condition: template
-              value_template: "{{ critical_slot_1_active }}"
-          then:
-            - action: "notify.{{ states(critical_push_service_1) }}"
-              data:
-                title: !input alert_title
-                message: !input alert_message
-                data: "{{ notify_data }}"
-              continue_on_error: true
-        - if:
-            - condition: template
-              value_template: "{{ critical_slot_2_active }}"
-          then:
-            - action: "notify.{{ states(critical_push_service_2) }}"
-              data:
-                title: !input alert_title
-                message: !input alert_message
-                data: "{{ notify_data }}"
-              continue_on_error: true
-
+            - *encore_en_alerte
+        # v6.0 : l'alerte est le premier tour de la boucle, les rappels sont
+        # les suivants. Sans rappel, la boucle attend quand même la fin de
+        # l'alerte : c'est ce run qui annonce le retour à la normale.
         - repeat:
-            # v5.9 : la garde "repeat_seconds > 0" a ete retiree d'ici. La
-            # boucle doit tourner meme quand la repetition est coupee, sinon
-            # le run se termine avant d'avoir vu le retour a la normale --
-            # et c'est lui, desormais, qui doit l'annoncer. La repetition
-            # reste desactivable : c'est le if interne qui decide d'envoyer
-            # un rappel ou non.
             while:
-              - condition: template
-                value_template: >
-                  {% if numeric_list | length > 0 %}
-                    {{ numeric_list | map('states') | map('float', -1000000)
-                       | select('gt', numeric_above | float(0)) | list | length > 0 }}
-                  {% else %}
-                    {{ state_list | select('is_state', alert_state) | list | length > 0 }}
-                  {% endif %}
+              - *encore_en_alerte
             sequence:
-              - wait_for_trigger:
-                  - trigger: numeric_state
-                    entity_id: !input numeric_entity
-                    below: !input numeric_above
-                  - trigger: state
-                    entity_id: !input state_entity
-                    from: !input alert_state
-                # v5.9 : exprime en secondes au lieu de !input repeat_interval,
-                # pour pouvoir retomber sur 24h quand la repetition est coupee.
-                # La boucle attend alors la resolution sans rien envoyer.
-                timeout: "{{ repeat_seconds if repeat_seconds > 0 else 86400 }}"
-                continue_on_timeout: true
-              # v5.9 : un if, PAS un condition. Un condition faux arretait
-              # TOUT le script -- c'etait la seule sortie de boucle, et c'est
-              # ce qui rendait impossible d'ajouter quoi que ce soit apres.
-              # Avec un if, la sequence se termine normalement, le while se
-              # reevalue, la boucle sort proprement, et le run atteint enfin
-              # le retour a la normale.
               - if:
                   - condition: template
-                    value_template: "{{ repeat_seconds > 0 }}"
-                  - condition: template
-                    value_template: >
-                      {% if numeric_list | length > 0 %}
-                        {{ numeric_list | map('states') | map('float', -1000000)
-                           | select('gt', numeric_above | float(0)) | list | length > 0 }}
-                      {% else %}
-                        {{ state_list | select('is_state', alert_state) | list | length > 0 }}
-                      {% endif %}
+                    value_template: "{{ repeat.first or repeat_seconds > 0 }}"
                 then:
-                  - action: notify.send_message
-                    continue_on_error: true
-                    target:
-                      entity_id: "{{ notify_entity_generic }}"
-                    data:
-                      title: !input alert_title
-                      message: !input alert_message
-
+                  # Les téléphones en dernier : un nom de service inexistant
+                  # arrête le run, même avec continue_on_error.
                   - if:
                       - condition: template
-                        value_template: "{{ critical_slot_1_active }}"
+                        value_template: "{{ notify_entity | length > 0 }}"
                     then:
-                      - action: "notify.{{ states(critical_push_service_1) }}"
+                      - action: notify.send_message
+                        continue_on_error: true
+                        target:
+                          entity_id: !input notify_entity
                         data:
                           title: !input alert_title
                           message: !input alert_message
-                          data: "{{ notify_data }}"
-                        continue_on_error: true
                   - if:
                       - condition: template
-                        value_template: "{{ critical_slot_2_active }}"
+                        value_template: "{{ notify_service | length > 0 }}"
                     then:
-                      - action: "notify.{{ states(critical_push_service_2) }}"
+                      - action: "{{ notify_service }}"
+                        continue_on_error: true
                         data:
                           title: !input alert_title
                           message: !input alert_message
-                          data: "{{ notify_data }}"
-                        continue_on_error: true
+                          data: "{{ alert_data }}"
+              # L'alerte a pu finir pendant l'envoi : ne pas l'attendre alors.
+              - if:
+                  - *encore_en_alerte
+                then:
+                  - wait_for_trigger:
+                      - trigger: numeric_state
+                        entity_id: !input numeric_entity
+                        below: !input numeric_above
+                      - trigger: state
+                        entity_id: !input state_entity
+                        from: !input alert_state
+                    timeout: "{{ repeat_seconds if repeat_seconds > 0 else 86400 }}"
+                    continue_on_timeout: true
 
         # ── Retour à la normale — émis par le run qui a alerté (v5.9) ──────
         # La boucle ci-dessus ne sort QUE lorsque plus aucun capteur n'est en
@@ -696,62 +559,79 @@ action:
                    and watched_entities | select('has_value') | list | length
                        == watched_entities | length }}
           then:
+            - if:
+                - condition: template
+                  value_template: "{{ notify_entity | length > 0 }}"
+              then:
+                - action: notify.send_message
+                  continue_on_error: true
+                  target:
+                    entity_id: !input notify_entity
+                  data:
+                    title: !input resolved_title
+                    message: !input resolved_message
+            - if:
+                - condition: template
+                  value_template: "{{ notify_service | length > 0 }}"
+              then:
+                - action: "{{ notify_service }}"
+                  continue_on_error: true
+                  data:
+                    title: !input resolved_title
+                    message: !input resolved_message
+
+    # ── Capteur muet : unavailable/unknown, ou données trop anciennes ─────
+    - conditions:
+        - condition: template
+          value_template: "{{ max_age_minutes > 0 }}"
+        - condition: or
+          conditions:
+            - condition: trigger
+              id:
+                - watchdog_unavailable_numeric
+                - watchdog_unavailable_state
+            - condition: and
+              conditions:
+                - condition: trigger
+                  id: watchdog_periodic
+                - condition: template
+                  value_template: >
+                    {# Ne notifie qu'UNE fois par tranche de 24h tant que ça reste hors ligne,
+                       au lieu de spammer a chaque verification periodique (toutes les
+                       watchdog_check_frequency minutes). Des qu'un capteur franchit
+                       max_age_minutes, la fenetre [max_age_minutes, max_age_minutes +
+                       check_minutes[ notifie une fois, puis se tait jusqu'a la meme
+                       fenetre 24h plus tard. #}
+                    {% set ns = namespace(stale=false) %}
+                    {% for e in aged_entities %}
+                      {# v5.12 : last_reported, PAS last_updated, qui reste fige tant que la valeur ne change pas. #}
+                      {% set stale_min = (now() - states[e].last_reported).total_seconds() / 60 %}
+                      {% if stale_min > max_age_minutes and (stale_min - max_age_minutes) % 1440 < watchdog_check_minutes %}
+                        {% set ns.stale = true %}
+                      {% endif %}
+                    {% endfor %}
+                    {{ ns.stale }}
+      sequence:
+        - if:
+            - condition: template
+              value_template: "{{ notify_entity | length > 0 }}"
+          then:
             - action: notify.send_message
               continue_on_error: true
               target:
                 entity_id: !input notify_entity
               data:
-                title: !input resolved_title
-                message: !input resolved_message
-
-    # ── Capteur unavailable/unknown ───────────────────────────────────────
-    - conditions:
-        - condition: trigger
-          id:
-            - watchdog_unavailable_numeric
-            - watchdog_unavailable_state
-        - condition: template
-          value_template: "{{ max_age_minutes > 0 }}"
-      sequence:
-        - action: notify.send_message
-          continue_on_error: true
-          target:
-            entity_id: !input notify_entity
-          data:
-            title: "{{ watchdog_title }}"
-            message: "{{ watchdog_message }}"
-
-    # ── Watchdog périodique — données trop anciennes ──────────────────────
-    - conditions:
-        - condition: trigger
-          id: watchdog_periodic
-        - condition: template
-          value_template: "{{ max_age_minutes > 0 }}"
-        - condition: template
-          value_template: >
-            {# Ne notifie qu'UNE fois par tranche de 24h tant que ça reste hors ligne,
-               au lieu de spammer a chaque verification periodique (toutes les
-               watchdog_check_frequency minutes). Des qu'un capteur franchit
-               max_age_minutes, la fenetre [max_age_minutes, max_age_minutes +
-               check_minutes[ notifie une fois, puis se tait jusqu'a la meme
-               fenetre 24h plus tard. #}
-            {% set ns = namespace(stale=false) %}
-            {% for e in aged_entities %}
-              {# v5.12 : last_reported, PAS last_updated, qui reste fige tant que la valeur ne change pas. #}
-              {% set stale_min = (now() - states[e].last_reported).total_seconds() / 60 %}
-              {% if stale_min > max_age_minutes and (stale_min - max_age_minutes) % 1440 < watchdog_check_minutes %}
-                {% set ns.stale = true %}
-              {% endif %}
-            {% endfor %}
-            {{ ns.stale }}
-      sequence:
-        - action: notify.send_message
-          continue_on_error: true
-          target:
-            entity_id: !input notify_entity
-          data:
-            title: "{{ watchdog_title }}"
-            message: "{{ watchdog_message }}"
+                title: "{{ watchdog_title }}"
+                message: "{{ watchdog_message }}"
+        - if:
+            - condition: template
+              value_template: "{{ notify_service | length > 0 }}"
+          then:
+            - action: "{{ notify_service }}"
+              continue_on_error: true
+              data:
+                title: "{{ watchdog_title }}"
+                message: "{{ watchdog_message }}"
 
   # ── Auto-réparation (v5.5) — indépendante du choose ci-dessus ────────────
   # Volontairement PAS une branche de plus dans le choose : le choose est
