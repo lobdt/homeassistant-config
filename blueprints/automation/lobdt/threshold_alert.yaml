@@ -3,7 +3,7 @@ blueprint:
   description: >
     # 🔔 Threshold Alert & Repeat
 
-    **Version: 6.0**
+    **Version: 6.0.1**
 
 
     Envoie une notification répétée tant qu'un ou plusieurs capteurs dépassent
@@ -65,6 +65,8 @@ blueprint:
 
     **Versions :**
 
+    - **6.0.1** : un capteur contrôlé à la minute exacte de la limite est signalé
+      tout de suite, et non un jour plus tard.
     - **6.0** : un champ « Service des téléphones » remplace les quatre champs
       `critical_push_*`. ⚠️ Instances à mettre à jour.
     - **5.13** : champ facultatif « Entité(s) dont l'âge est surveillé », pour
@@ -606,7 +608,7 @@ action:
                     {% for e in aged_entities %}
                       {# v5.12 : last_reported, PAS last_updated, qui reste fige tant que la valeur ne change pas. #}
                       {% set stale_min = (now() - states[e].last_reported).total_seconds() / 60 %}
-                      {% if stale_min > max_age_minutes and (stale_min - max_age_minutes) % 1440 < watchdog_check_minutes %}
+                      {% if stale_min >= max_age_minutes and (stale_min - max_age_minutes) % 1440 < watchdog_check_minutes %}
                         {% set ns.stale = true %}
                       {% endif %}
                     {% endfor %}
@@ -651,7 +653,7 @@ action:
                     {% set reload_threshold = max_age_minutes * 0.8 %}
                     {# v5.12 : last_reported, PAS last_updated. #}
                     {% set stale_min = (now() - states[repeat.item].last_reported).total_seconds() / 60 %}
-                    {{ stale_min > reload_threshold and (stale_min - reload_threshold) % 1440 < watchdog_check_minutes }}
+                    {{ stale_min >= reload_threshold and (stale_min - reload_threshold) % 1440 < watchdog_check_minutes }}
               then:
                 - action: homeassistant.reload_config_entry
                   target:
